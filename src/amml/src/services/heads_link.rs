@@ -9,6 +9,8 @@ use crate::services::HeadsDescriptor;
 // the registration with the mod manager; a poll reads at most MAX_EVENTS_PER_POLL events
 pub struct HeadsLink {
     link: ManagerLink,
+    // the manager's switch of the mod, as the events read so far leave it
+    switched_off: bool,
 }
 
 impl HeadsLink {
@@ -18,7 +20,7 @@ impl HeadsLink {
     // the link waits for the manager's tables; `state` says when it is connected
     pub fn start(ctx: &Ctx) -> Result<Self, LinkError> {
         let link = ManagerLink::start_without_frame(ctx, HeadsDescriptor::TEXT)?;
-        Ok(Self { link })
+        Ok(Self { link, switched_off: false })
     }
 
     pub fn state(&self) -> LinkState {
@@ -35,6 +37,11 @@ impl HeadsLink {
         }
     }
 
+    // true between the manager's `Disabled` and `Enabled`; a manager that is gone switches nothing off
+    pub fn switched_off(&self) -> bool {
+        self.switched_off
+    }
+
     // reads the queued manager events; true when the settings changed
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
@@ -42,7 +49,12 @@ impl HeadsLink {
             let mut read = 0;
             for event in self.link.events() {
                 read += 1;
-                changed |= matches!(event, ModEvent::SettingsChanged { .. });
+                match event {
+                    ModEvent::SettingsChanged { .. } => changed = true,
+                    ModEvent::Disabled => self.switched_off = true,
+                    ModEvent::Enabled | ModEvent::ManagerGone => self.switched_off = false,
+                    _ => {}
+                }
             }
             if read < EventDrain::CAPACITY {
                 break;

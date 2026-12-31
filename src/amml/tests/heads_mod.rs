@@ -137,7 +137,7 @@ fn a_skin_change_replaces_the_texture_and_frees_the_old_one() {
     assert_eq!(uploads.len(), 2);
     assert_eq!(rig.game.textures().unloads(), vec![first]);
     assert_eq!(rig.icon(7).texture, Some(uploads[1].0));
-    assert!(rig.logged("info heads skin changed uuid=11111111 source=skin"));
+    assert!(rig.logged("info heads skin changed uuid=11111111 source=skin face=yes actor=7"));
 }
 
 #[test]
@@ -544,4 +544,287 @@ fn a_device_reset_with_the_faces_off_uploads_when_they_are_turned_on() {
     );
     assert_eq!(rig.game.textures().uploads().len(), 2);
     assert!(rig.icon(7).texture.is_some());
+}
+
+mod player_faces {
+    use alaydriem_heads::HeadsMod;
+    use amm_client::test_support::FakeTable;
+    use amm_core::structs::event::ModEvent;
+    use amml_api::amml_abi::WorldLeft;
+    use amml_api::testing::FakeGame;
+    use amml_api::{ActorUniqueId, FaceRead, FaceRevision, PlayerFaces, PlayerFacesTable};
+
+    use super::{alex, steve};
+    use crate::support::heads_rig::HeadsRig;
+    use crate::support::other_faces::OtherFaces;
+    use crate::support::skins::Skins;
+
+    static OTHER: PlayerFacesTable = PlayerFacesTable::of::<OtherFaces>();
+
+    fn faces(rig: &HeadsRig) -> PlayerFaces {
+        PlayerFaces::require(&rig.game.ctx().registry()).unwrap()
+    }
+
+    fn read(faces: PlayerFaces, actor: i64, known: Option<FaceRevision>) -> (FaceRead, [u8; PlayerFaces::BYTES]) {
+        let mut out = [0; PlayerFaces::BYTES];
+        let read = faces.read(ActorUniqueId(actor), known, &mut out);
+        (read, out)
+    }
+
+    // the revision and the colour of the first pixel of the face of `actor`
+    fn copied(faces: PlayerFaces, actor: i64) -> (FaceRevision, [u8; 4]) {
+        match read(faces, actor, None) {
+            (FaceRead::Copied(revision), out) => (revision, [out[0], out[1], out[2], out[3]]),
+            (other, _) => panic!("no face of {actor}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_face_of_the_right_player_is_given() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7), alex(8)]);
+        let faces = faces(&rig);
+
+        assert_eq!(copied(faces, 7).1, [10, 200, 30, 255]);
+        assert_eq!(copied(faces, 8).1, [200, 10, 30, 255]);
+        assert_eq!(read(faces, 9, None).0, FaceRead::NoFace);
+    }
+
+    #[test]
+    fn a_known_revision_reads_unchanged() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7)]);
+        let faces = faces(&rig);
+        let (revision, _) = copied(faces, 7);
+
+        let (again, out) = read(faces, 7, Some(revision));
+
+        assert_eq!(again, FaceRead::Unchanged);
+        assert_eq!(out, [0; PlayerFaces::BYTES]);
+    }
+
+    #[test]
+    fn a_skin_change_gives_a_new_revision() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7)]);
+        let faces = faces(&rig);
+        let (first, _) = copied(faces, 7);
+
+        rig.game.raise_skin(HeadsRig::STEVE, Some(Skins::classic([1, 2, 3])));
+
+        let (read, out) = read(faces, 7, Some(first));
+        assert!(matches!(read, FaceRead::Copied(second) if second != first), "{read:?}");
+        assert_eq!(out[..4], [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn a_skin_that_cannot_be_read_gives_no_face_until_one_can() {
+        let rig = HeadsRig::new();
+        rig.add(vec![HeadsRig::entry(HeadsRig::STEVE, 7, "Steve", Some(Skins::unreadable()))]);
+        let faces = faces(&rig);
+        assert_eq!(read(faces, 7, None).0, FaceRead::NoFace);
+
+        rig.game.raise_skin(HeadsRig::STEVE, Some(Skins::classic([1, 2, 3])));
+        let (first, pixel) = copied(faces, 7);
+        assert_eq!(pixel, [1, 2, 3, 255]);
+
+        rig.game.raise_skin(HeadsRig::STEVE, Some(Skins::empty()));
+        assert_eq!(read(faces, 7, Some(first)).0, FaceRead::NoFace);
+        assert_eq!(rig.icon(7).texture, None);
+
+        rig.game.raise_skin(HeadsRig::STEVE, None);
+        rig.game.raise_skin(HeadsRig::STEVE, Some(Skins::classic([4, 5, 6])));
+        assert_eq!(copied(faces, 7).1, [4, 5, 6, 255]);
+        assert!(rig.icon(7).texture.is_some());
+    }
+
+    #[test]
+    fn the_skin_line_says_if_a_face_was_read_and_whose() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7)]);
+
+        rig.game.raise_skin(HeadsRig::STEVE, Some(Skins::unreadable()));
+        rig.game.raise_skin(HeadsRig::STEVE, None);
+        rig.game.raise_skin(HeadsRig::ALEX, Some(Skins::classic([1, 2, 3])));
+
+        assert!(rig.logged("info heads skin changed uuid=11111111 source=skin face=no actor=7"));
+        assert!(rig.logged("info heads skin changed uuid=11111111 source=none face=no actor=7"));
+        assert!(rig.logged("info heads skin changed uuid=22222222 source=skin face=yes actor=none"));
+    }
+
+    #[test]
+    fn a_second_list_entry_with_an_unreadable_skin_removes_the_face() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7)]);
+        let (texture, _, _) = rig.game.textures().uploads()[0];
+        let faces = faces(&rig);
+        let (first, _) = copied(faces, 7);
+
+        rig.add(vec![HeadsRig::entry(HeadsRig::STEVE, 7, "Steve", Some(Skins::unreadable()))]);
+
+        assert_eq!(read(faces, 7, Some(first)).0, FaceRead::NoFace);
+        assert_eq!(rig.game.textures().unloads(), vec![texture]);
+        assert_eq!(rig.icon(7).texture, None);
+    }
+
+    #[test]
+    fn a_second_list_entry_with_a_new_skin_gives_a_new_revision() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7)]);
+        let faces = faces(&rig);
+        let (first, _) = copied(faces, 7);
+
+        rig.add(vec![HeadsRig::entry(HeadsRig::STEVE, 7, "Steve", Some(Skins::classic([1, 2, 3])))]);
+
+        let (read, out) = read(faces, 7, Some(first));
+        assert!(matches!(read, FaceRead::Copied(second) if second != first), "{read:?}");
+        assert_eq!(out[..4], [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn leaving_the_world_gives_no_face() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7)]);
+        let faces = faces(&rig);
+        let (revision, _) = copied(faces, 7);
+
+        rig.game.raise(&mut WorldLeft { header: FakeGame::header::<WorldLeft>(), epoch: 0 });
+
+        assert_eq!(read(faces, 7, Some(revision)).0, FaceRead::NoFace);
+    }
+
+    #[test]
+    fn a_disabled_mod_reads_off() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7)]);
+        let faces = faces(&rig);
+        copied(faces, 7);
+
+        rig.game.disable::<HeadsMod>();
+
+        assert_eq!(read(faces, 7, None).0, FaceRead::Off);
+    }
+
+    #[test]
+    fn faces_are_given_with_the_locator_bar_setting_off() {
+        let rig = HeadsRig::with_config(Some("heads {\n  enabled = false\n}\n"));
+        rig.tick();
+        rig.add(vec![steve(7)]);
+
+        assert_eq!(copied(faces(&rig), 7).1, [10, 200, 30, 255]);
+        assert!(rig.game.textures().uploads().is_empty());
+    }
+
+    #[test]
+    fn another_provider_leaves_heads_running() {
+        let game = HeadsRig::served_game();
+        FakeTable::provide(&game.ctx()).unwrap();
+        game.provide_from_another_mod(&OTHER).unwrap();
+        game.load::<HeadsMod>().unwrap();
+        game.enable::<HeadsMod>().unwrap();
+        let rig = HeadsRig { game };
+
+        rig.add(vec![steve(7)]);
+
+        assert_eq!(rig.logged_count("info heads player faces not provided"), 1);
+        assert!(rig.icon(7).texture.is_some());
+        assert_eq!(read(faces(&rig), 7, None).0, FaceRead::NoFace);
+    }
+
+    #[test]
+    fn a_revision_is_not_used_again_after_disable_and_enable() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7)]);
+        let (before, _) = copied(faces(&rig), 7);
+
+        rig.game.disable::<HeadsMod>();
+        rig.game.enable::<HeadsMod>().unwrap();
+        rig.add(vec![alex(7)]);
+
+        let (read, out) = read(faces(&rig), 7, Some(before));
+        assert!(matches!(read, FaceRead::Copied(after) if after != before), "{read:?}");
+        assert_eq!(out[..4], [200, 10, 30, 255]);
+    }
+
+    #[test]
+    fn a_mod_the_manager_switches_off_reads_off() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7), alex(8)]);
+        rig.tick();
+        let faces = faces(&rig);
+        let (revision, _) = copied(faces, 7);
+
+        rig.manager_event(ModEvent::Disabled);
+
+        assert_eq!(read(faces, 7, None).0, FaceRead::Off);
+        assert_eq!(read(faces, 7, Some(revision)).0, FaceRead::Off);
+        assert_eq!(read(faces, 8, None).0, FaceRead::Off);
+    }
+
+    #[test]
+    fn a_mod_the_manager_switches_on_again_gives_the_same_faces_and_revisions() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7), alex(8)]);
+        rig.tick();
+        let faces = faces(&rig);
+        let (revision, _) = copied(faces, 7);
+        rig.manager_event(ModEvent::Disabled);
+
+        rig.manager_event(ModEvent::Enabled);
+
+        assert_eq!(copied(faces, 7), (revision, [10, 200, 30, 255]));
+        assert_eq!(read(faces, 7, Some(revision)).0, FaceRead::Unchanged);
+        assert_eq!(copied(faces, 8).1, [200, 10, 30, 255]);
+    }
+
+    #[test]
+    fn a_skin_that_arrives_while_switched_off_shows_after_the_switch_on() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7)]);
+        rig.tick();
+        let faces = faces(&rig);
+        let (first, _) = copied(faces, 7);
+        rig.manager_event(ModEvent::Disabled);
+
+        rig.game.raise_skin(HeadsRig::STEVE, Some(Skins::classic([1, 2, 3])));
+        rig.add(vec![alex(8)]);
+        rig.manager_event(ModEvent::Enabled);
+
+        let (read, out) = read(faces, 7, Some(first));
+        assert!(matches!(read, FaceRead::Copied(second) if second != first), "{read:?}");
+        assert_eq!(out[..4], [1, 2, 3, 255]);
+        assert_eq!(copied(faces, 8).1, [200, 10, 30, 255]);
+    }
+
+    #[test]
+    fn a_mod_the_manager_has_off_at_the_start_reads_off() {
+        let rig = HeadsRig::new();
+        // the manager queues this when the mod registers
+        rig.manager_event(ModEvent::Disabled);
+
+        rig.add(vec![steve(7)]);
+
+        assert_eq!(read(faces(&rig), 7, None).0, FaceRead::Off);
+    }
+
+    #[test]
+    fn a_manager_that_goes_leaves_the_faces_on() {
+        let rig = HeadsRig::new();
+        rig.add(vec![steve(7)]);
+        rig.manager_event(ModEvent::Disabled);
+
+        FakeTable::gone(&rig.game);
+        rig.tick();
+
+        assert_eq!(copied(faces(&rig), 7).1, [10, 200, 30, 255]);
+    }
+
+    #[test]
+    fn faces_are_given_without_a_manager() {
+        let rig = HeadsRig::with_config(None);
+        rig.tick();
+        rig.add(vec![steve(7)]);
+
+        assert_eq!(copied(faces(&rig), 7).1, [10, 200, 30, 255]);
+    }
 }

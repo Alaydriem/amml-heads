@@ -16,6 +16,10 @@ struct Entry<T> {
 ///
 /// Holds at most `capacity` entries. Adding past capacity evicts the least recently used
 /// entry and hands its texture back for release. Allocation happens only in `apply`.
+///
+/// A player with no readable face, or whose face was evicted, is remembered by uuid and actor, so
+/// that a later skin gives the face. At most `capacity` such players are held; past it the one noted
+/// longest ago is forgotten.
 pub struct FaceStore<T> {
     capacity: usize,
     uploads_per_frame: usize,
@@ -24,6 +28,8 @@ pub struct FaceStore<T> {
     free: Vec<usize>,
     by_uuid: HashMap<[u8; 16], usize>,
     by_actor: HashMap<i64, usize>,
+    // the actor of each player with no face, and when the player was noted
+    faceless: HashMap<[u8; 16], (i64, u64)>,
     clock: u64,
     next_generation: u32,
 }
@@ -38,6 +44,7 @@ impl<T> FaceStore<T> {
             free: (0..capacity).rev().collect(),
             by_uuid: HashMap::with_capacity(capacity),
             by_actor: HashMap::with_capacity(capacity),
+            faceless: HashMap::with_capacity(capacity),
             clock: 0,
             next_generation: 0,
         }
@@ -56,7 +63,12 @@ impl<T> FaceStore<T> {
         match update {
             FaceUpdate::Add { uuid, actor, face } => self.add(uuid, actor, face, released),
             FaceUpdate::Skin { uuid, face } => {
-                let Some(&slot) = self.by_uuid.get(&uuid) else { return };
+                let Some(&slot) = self.by_uuid.get(&uuid) else {
+                    if let Some((actor, _)) = self.faceless.remove(&uuid) {
+                        self.add(uuid, actor, face, released);
+                    }
+                    return;
+                };
                 let generation = self.take_generation();
                 if let Some(entry) = self.slots[slot].as_mut() {
                     if let Some(texture) = entry.texture.take() {
@@ -67,12 +79,29 @@ impl<T> FaceStore<T> {
                     entry.generation = generation;
                 }
             }
+            FaceUpdate::Faceless { uuid, actor } => {
+                if let Some(&slot) = self.by_uuid.get(&uuid) {
+                    self.free_slot(slot, released);
+                }
+                if let Some(&slot) = self.by_actor.get(&actor) {
+                    self.free_slot(slot, released);
+                }
+                self.note_faceless(uuid, actor);
+            }
+            FaceUpdate::SkinUnreadable { uuid } => {
+                let Some(&slot) = self.by_uuid.get(&uuid) else { return };
+                let Some(actor) = self.slots[slot].as_ref().map(|entry| entry.actor) else { return };
+                self.free_slot(slot, released);
+                self.note_faceless(uuid, actor);
+            }
             FaceUpdate::Remove { uuid } => {
+                self.faceless.remove(&uuid);
                 if let Some(&slot) = self.by_uuid.get(&uuid) {
                     self.free_slot(slot, released);
                 }
             }
             FaceUpdate::Clear => {
+                self.faceless.clear();
                 for slot in 0..self.slots.len() {
                     self.free_slot(slot, released);
                 }
@@ -151,10 +180,29 @@ impl<T> FaceStore<T> {
         entry.texture.as_ref()
     }
 
+    /// The generation and face of an actor, marking the entry as recently used. The generation is
+    /// new after each change of the face.
+    pub fn face_for(&mut self, actor: i64) -> Option<(u32, &FaceImage)> {
+        let slot = *self.by_actor.get(&actor)?;
+        self.clock += 1;
+        let entry = self.slots[slot].as_mut()?;
+        entry.last_used = self.clock;
+        Some((entry.generation, &entry.face))
+    }
+
+    /// The actor of a player with a face, or of one remembered without.
+    pub fn actor_of(&self, uuid: [u8; 16]) -> Option<i64> {
+        match self.by_uuid.get(&uuid) {
+            Some(&slot) => self.slots[slot].as_ref().map(|entry| entry.actor),
+            None => self.faceless.get(&uuid).map(|&(actor, _)| actor),
+        }
+    }
+
     fn add(&mut self, uuid: [u8; 16], actor: i64, face: Box<FaceImage>, released: &mut Vec<T>) {
         if self.capacity == 0 {
             return;
         }
+        self.forget_faceless(uuid, actor);
         if let Some(&slot) = self.by_uuid.get(&uuid) {
             self.free_slot(slot, released);
         }
@@ -173,6 +221,25 @@ impl<T> FaceStore<T> {
         self.by_actor.insert(actor, slot);
     }
 
+    fn forget_faceless(&mut self, uuid: [u8; 16], actor: i64) {
+        self.faceless.retain(|key, (other, _)| *key != uuid && *other != actor);
+    }
+
+    fn note_faceless(&mut self, uuid: [u8; 16], actor: i64) {
+        if self.capacity == 0 {
+            return;
+        }
+        self.forget_faceless(uuid, actor);
+        if self.faceless.len() >= self.capacity {
+            let oldest = self.faceless.iter().min_by_key(|(_, (_, noted))| *noted).map(|(key, _)| *key);
+            if let Some(oldest) = oldest {
+                self.faceless.remove(&oldest);
+            }
+        }
+        self.clock += 1;
+        self.faceless.insert(uuid, (actor, self.clock));
+    }
+
     fn evict_least_recent(&mut self, released: &mut Vec<T>) {
         let oldest = self
             .slots
@@ -181,8 +248,11 @@ impl<T> FaceStore<T> {
             .filter_map(|(slot, entry)| entry.as_ref().map(|entry| (slot, entry.last_used)))
             .min_by_key(|&(_, last_used)| last_used)
             .map(|(slot, _)| slot);
-        if let Some(slot) = oldest {
-            self.free_slot(slot, released);
+        let Some(slot) = oldest else { return };
+        let player = self.slots[slot].as_ref().map(|entry| (entry.uuid, entry.actor));
+        self.free_slot(slot, released);
+        if let Some((uuid, actor)) = player {
+            self.note_faceless(uuid, actor);
         }
     }
 

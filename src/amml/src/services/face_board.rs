@@ -4,7 +4,7 @@ use heads_core::structs::{FaceImage, FaceKey, FaceUpdate};
 
 /// The faces of the players in the world and the texture each one owns once uploaded.
 ///
-/// Bound: `CAPACITY` faces; adding past it evicts the least recently drawn face and hands its texture back. Textures
+/// Bound: `CAPACITY` faces; adding past it evicts the least recently used face and hands its texture back. Textures
 /// that are no longer wanted wait in `released` until `take_released`; the caller unloads them.
 pub struct FaceBoard {
     store: FaceStore<TextureId>,
@@ -63,6 +63,16 @@ impl FaceBoard {
     /// Stores the texture made for `key`; a texture nobody wants any more comes back.
     pub fn attach(&mut self, key: FaceKey, texture: TextureId) -> Option<TextureId> {
         self.store.attach(key, texture)
+    }
+
+    /// The actor of a player in the list, with a face or without.
+    pub fn actor_of(&self, uuid: [u8; 16]) -> Option<i64> {
+        self.store.actor_of(uuid)
+    }
+
+    /// The generation and face of a player, marking the face as recently used.
+    pub fn face_for(&mut self, actor: i64) -> Option<(u32, &FaceImage)> {
+        self.store.face_for(actor)
     }
 
     /// The texture of a player, marking the face as recently drawn.

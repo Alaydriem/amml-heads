@@ -41,6 +41,25 @@ fn texture_for_hit_128(c: &mut Criterion) {
     c.bench_function("texture_for_hit_128", |b| b.iter(|| store.texture_for(black_box(64)).copied()));
 }
 
+// one read of another mod: the lookup and the copy of the pixels
+fn face_for_copy_128(c: &mut Criterion) {
+    let mut store = FaceStore::<u32>::new(128, 128);
+    let mut released = Vec::new();
+    for n in 0..128u8 {
+        let update = FaceUpdate::Add { uuid: [n; 16], actor: i64::from(n), face: Box::new(FaceImage::new([n; 4096])) };
+        store.apply(update, &mut released);
+    }
+    let mut out = [0u8; 4096];
+    c.bench_function("face_for_copy_128", |b| {
+        b.iter(|| {
+            if let Some((_, face)) = store.face_for(black_box(64)) {
+                out = face.pixels;
+            }
+            black_box(&out);
+        })
+    });
+}
+
 fn full_world(players: usize) -> (FaceGlyphs, PlayerDirectory) {
     let mut glyphs = FaceGlyphs::new();
     let mut directory = PlayerDirectory::new();
@@ -91,6 +110,7 @@ criterion_group!(
     extract_256,
     sample_icon,
     texture_for_hit_128,
+    face_for_copy_128,
     place_chat_line,
     place_join_line_240_players,
     place_edit_chat_line
