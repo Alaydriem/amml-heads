@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "heads-amml"
-version = "26.63.8"
+version = "26.71.5"
 dependencies = [
  "amm-client",
  "amm-core",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "heads-bench"
-version = "26.63.8"
+version = "26.71.5"
 dependencies = [
  "criterion",
  "heads-core",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "heads-core"
-version = "26.63.8"
+version = "26.71.5"
 dependencies = [
  "serde",
  "serde_json",

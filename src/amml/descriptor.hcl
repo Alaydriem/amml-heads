@@ -1,7 +1,7 @@
 namespace    = "alaydriem"
 name         = "heads"
 display_name = "Heads"
-version      = "26.63.8"
+version      = "26.71.5"
 author       = "Alaydriem"
 config_path  = "config.hcl"
 
