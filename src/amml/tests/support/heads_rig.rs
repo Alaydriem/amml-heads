@@ -95,7 +95,12 @@ impl HeadsRig {
 
     pub fn settings_changed(&self, config: &str) {
         FakeTable::set_config(config);
-        FakeTable::push_event(ModEvent::SettingsChanged { paths: 1 });
+        self.manager_event(ModEvent::SettingsChanged { paths: 1 });
+    }
+
+    // the manager queues `event`, and the next tick reads it
+    pub fn manager_event(&self, event: ModEvent) {
+        FakeTable::push_event(event);
         self.tick();
     }
 

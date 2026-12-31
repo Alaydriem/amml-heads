@@ -5,12 +5,15 @@ use amml_api::amml_abi::{
     LocatorBarIconDraw, ModsLoaded, PlayerListUpdate, PlayerSkinChanged, ProviderGone, ProviderReady, ScreenshotTaken,
     ScreenshotWritten, TexturesReloaded, WorldLeft,
 };
-use amml_api::{AmmlMod, ApiError, Area, Ctx, DisableCtx, Uses};
+use amml_api::{AmmlMod, ApiError, Area, Ctx, DisableCtx, PlayerFacesTable, Uses};
 
-use crate::services::{HeadsLink, HeadsListeners, HeadsRuntime};
+use crate::services::{HeadsFaces, HeadsLink, HeadsListeners, HeadsRuntime};
 
 // what the enabled mod owns. `disable` takes it, which drops the listeners and closes the link
 static RUNNING: Mutex<Option<HeadsListeners>> = Mutex::new(None);
+
+// what another mod reads the faces through
+static FACES: PlayerFacesTable = PlayerFacesTable::of::<HeadsFaces>();
 
 // the AMML entry point: enable starts the manager link and the listeners, disable removes them and leaves the mod
 // manager
@@ -86,15 +89,21 @@ impl AmmlMod for HeadsMod {
         };
         let runtime = Arc::new(HeadsRuntime::new(log, ctx.textures(), ctx.chat()));
         runtime.attach(link);
-        let listeners = HeadsListeners::start(ctx, runtime).inspect_err(|error| {
+        let listeners = HeadsListeners::start(ctx, Arc::clone(&runtime)).inspect_err(|error| {
             log.error("heads off", &[("error", &error.to_string())]);
         })?;
         *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(listeners);
+        // the runtime is attached first: a consumer can read as soon as the table is there
+        HeadsFaces::attach(runtime);
+        if let Err(error) = ctx.registry().provide(&FACES) {
+            log.info("heads player faces not provided", &[("error", &error.to_string())]);
+        }
         log.info("heads enabled", &[("features_off", &Self::features_off(ctx))]);
         Ok(())
     }
 
     fn disable(_ctx: &Ctx, _how: &DisableCtx) {
+        HeadsFaces::detach();
         let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(listeners) = running {
             listeners.stop();

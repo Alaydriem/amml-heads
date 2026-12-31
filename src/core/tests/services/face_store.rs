@@ -217,3 +217,137 @@ fn failed_upload_is_retried_until_the_skin_changes() {
     store.retry_upload(newer);
     assert!(!store.has_pending_upload());
 }
+
+fn painted(value: u8) -> Box<FaceImage> {
+    Box::new(FaceImage::new([value; 4096]))
+}
+
+#[test]
+fn a_face_read_keeps_the_face_from_eviction() {
+    let mut store = FaceStore::<u32>::new(2, 4);
+    let mut released = Vec::new();
+    add(&mut store, 1, 1, &mut released);
+    add(&mut store, 2, 2, &mut released);
+    assert!(store.face_for(1).is_some());
+    add(&mut store, 3, 3, &mut released);
+
+    assert!(store.face_for(1).is_some());
+    assert!(store.face_for(2).is_none());
+    assert!(store.face_for(3).is_some());
+}
+
+#[test]
+fn a_new_skin_gives_a_new_generation() {
+    let mut store = FaceStore::<u32>::new(4, 4);
+    let mut released = Vec::new();
+    add(&mut store, 1, 7, &mut released);
+    let (first, _) = store.face_for(7).unwrap();
+
+    store.apply(FaceUpdate::Skin { uuid: uuid(1), face: painted(9) }, &mut released);
+
+    let (second, face) = store.face_for(7).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(face.pixels, [9; 4096]);
+}
+
+#[test]
+fn a_skin_for_a_known_player_with_no_face_yet_gives_a_face() {
+    let mut store = FaceStore::<u32>::new(4, 4);
+    let mut released = Vec::new();
+    store.apply(FaceUpdate::Faceless { uuid: uuid(1), actor: 7 }, &mut released);
+    assert!(store.face_for(7).is_none());
+
+    store.apply(FaceUpdate::Skin { uuid: uuid(1), face: painted(9) }, &mut released);
+
+    assert_eq!(store.face_for(7).map(|(_, face)| face.pixels[0]), Some(9));
+    assert_eq!(next_key(&mut store).map(|key| key.actor), Some(7));
+}
+
+#[test]
+fn a_skin_with_no_readable_face_removes_the_old_face() {
+    let mut store = FaceStore::new(4, 4);
+    let mut released = Vec::new();
+    add_with_texture(&mut store, 1, 7, 70, &mut released);
+
+    store.apply(FaceUpdate::SkinUnreadable { uuid: uuid(1) }, &mut released);
+
+    assert!(store.face_for(7).is_none());
+    assert!(store.texture_for(7).is_none());
+    assert_eq!(released, vec![70]);
+
+    store.apply(FaceUpdate::Skin { uuid: uuid(1), face: painted(9) }, &mut released);
+    assert_eq!(store.face_for(7).map(|(_, face)| face.pixels[0]), Some(9));
+}
+
+#[test]
+fn players_with_no_face_are_remembered_up_to_the_capacity() {
+    let mut store = FaceStore::<u32>::new(2, 4);
+    let mut released = Vec::new();
+    for n in 1..=3u8 {
+        store.apply(FaceUpdate::Faceless { uuid: uuid(n), actor: i64::from(n) }, &mut released);
+    }
+
+    for n in 1..=3u8 {
+        store.apply(FaceUpdate::Skin { uuid: uuid(n), face: face() }, &mut released);
+    }
+
+    assert!(store.face_for(1).is_none());
+    assert!(store.face_for(2).is_some());
+    assert!(store.face_for(3).is_some());
+}
+
+#[test]
+fn a_removed_player_with_no_face_is_forgotten() {
+    let mut store = FaceStore::<u32>::new(4, 4);
+    let mut released = Vec::new();
+    store.apply(FaceUpdate::Faceless { uuid: uuid(1), actor: 1 }, &mut released);
+    store.apply(FaceUpdate::Faceless { uuid: uuid(2), actor: 2 }, &mut released);
+    store.apply(FaceUpdate::Remove { uuid: uuid(1) }, &mut released);
+    store.apply(FaceUpdate::Skin { uuid: uuid(1), face: face() }, &mut released);
+    store.apply(FaceUpdate::Clear, &mut released);
+    store.apply(FaceUpdate::Skin { uuid: uuid(2), face: face() }, &mut released);
+
+    assert!(store.is_empty());
+}
+
+#[test]
+fn a_skin_of_an_evicted_player_gives_its_face_again() {
+    let mut store = FaceStore::<u32>::new(2, 4);
+    let mut released = Vec::new();
+    for n in 1..=3u8 {
+        add(&mut store, n, i64::from(n), &mut released);
+    }
+    assert!(store.face_for(1).is_none());
+
+    store.apply(FaceUpdate::Skin { uuid: uuid(1), face: painted(9) }, &mut released);
+
+    assert_eq!(store.face_for(1).map(|(_, face)| face.pixels[0]), Some(9));
+    assert_eq!(store.len(), 2);
+}
+
+#[test]
+fn evicted_players_are_remembered_up_to_the_capacity() {
+    let mut store = FaceStore::<u32>::new(2, 4);
+    let mut released = Vec::new();
+    for n in 1..=5u8 {
+        add(&mut store, n, i64::from(n), &mut released);
+    }
+
+    store.apply(FaceUpdate::Skin { uuid: uuid(1), face: face() }, &mut released);
+    assert!(store.face_for(1).is_none());
+    store.apply(FaceUpdate::Skin { uuid: uuid(3), face: face() }, &mut released);
+    assert!(store.face_for(3).is_some());
+}
+
+#[test]
+fn a_new_player_with_the_actor_of_a_faceless_one_takes_its_place() {
+    let mut store = FaceStore::<u32>::new(4, 4);
+    let mut released = Vec::new();
+    store.apply(FaceUpdate::Faceless { uuid: uuid(1), actor: 7 }, &mut released);
+    add(&mut store, 2, 7, &mut released);
+
+    store.apply(FaceUpdate::Skin { uuid: uuid(1), face: painted(9) }, &mut released);
+
+    assert_eq!(store.len(), 1);
+    assert_eq!(store.face_for(7).map(|(_, face)| face.pixels[0]), Some(0));
+}

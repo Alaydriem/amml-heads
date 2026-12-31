@@ -1,11 +1,13 @@
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use amm_client::link::LinkState;
 use amml_api::amml_abi::{ChatMessageAdded, LocatorBarIconDraw, PlayerListUpdate, PlayerSkinChanged, TexturesReloaded};
 use amml_api::{
-    Chat, ChatMessageAddedExt, LocatorBarIconDrawExt, Logger, PlayerListAction, PlayerListEntry, PlayerListUpdateExt,
-    PlayerSkinChangedExt, Rect, Rgba, TextureId, TextureReload, Textures, TexturesReloadedExt,
+    Chat, ChatMessageAddedExt, FaceRead, FaceRevision, LocatorBarIconDrawExt, Logger, PlayerFaces, PlayerListAction,
+    PlayerListEntry, PlayerListUpdateExt, PlayerSkinChangedExt, Rect, Rgba, TextureId, TextureReload, Textures,
+    TexturesReloadedExt,
 };
 use heads_core::config::HeadsSettings;
 use heads_core::services::{IconSampler, QuadScaler};
@@ -13,6 +15,10 @@ use heads_core::structs::{ChatLine, FaceImage, FaceKey, FaceUpdate, IconRect, Me
 
 use crate::services::{ChatBoard, FaceBoard, FaceReader, HeadsLink, SkinDiagnostics};
 use crate::structs::{LineBudget, SettingsCell};
+
+// the number of the next runtime of the process. It is the high half of every face revision, so a store that starts
+// over after disable and enable repeats none
+static ENABLES: AtomicU32 = AtomicU32::new(1);
 
 // what the listeners share: the faces and their textures, the chat icons, the settings and the manager link.
 //
@@ -22,12 +28,16 @@ use crate::structs::{LineBudget, SettingsCell};
 // the game thread. No two locks are held at once.
 pub struct HeadsRuntime {
     log: Logger,
+    // the high half of the face revisions of this runtime
+    revision_base: u64,
     textures: Textures,
     chat: Chat,
     settings: SettingsCell,
     faces: Mutex<FaceBoard>,
     chat_board: Mutex<ChatBoard>,
     link: Mutex<Option<HeadsLink>>,
+    // the manager has the mod switched off: other mods get no face, and the store keeps them
+    switched_off: AtomicBool,
     configured: AtomicBool,
     diagnostics: SkinDiagnostics,
     // ticks to wait before the next upload retry on the tick, after an upload the loader refused
@@ -53,12 +63,14 @@ impl HeadsRuntime {
     pub fn new(log: Logger, textures: Textures, chat: Chat) -> Self {
         Self {
             log,
+            revision_base: u64::from(ENABLES.fetch_add(1, Ordering::Relaxed)) << 32,
             textures,
             chat,
             settings: SettingsCell::new(HeadsSettings::default()),
             faces: Mutex::new(FaceBoard::new()),
             chat_board: Mutex::new(ChatBoard::new()),
             link: Mutex::new(None),
+            switched_off: AtomicBool::new(false),
             configured: AtomicBool::new(false),
             diagnostics: SkinDiagnostics::new(log),
             upload_wait: AtomicU32::new(0),
@@ -82,6 +94,23 @@ impl HeadsRuntime {
 
     pub fn icon_count(&self) -> usize {
         self.lock_chat().icons()
+    }
+
+    // the face of `actor` for another mod, from any thread. It takes only the face lock
+    pub fn face(&self, actor: i64, known: Option<FaceRevision>, out: &mut [u8; PlayerFaces::BYTES]) -> FaceRead {
+        if self.switched_off.load(Ordering::Relaxed) {
+            return FaceRead::Off;
+        }
+        let mut faces = self.lock_faces();
+        let Some((generation, face)) = faces.face_for(actor) else { return FaceRead::NoFace };
+        let Some(revision) = NonZeroU64::new(self.revision_base | u64::from(generation)).map(FaceRevision) else {
+            return FaceRead::NoFace;
+        };
+        if known == Some(revision) {
+            return FaceRead::Unchanged;
+        }
+        *out = face.pixels;
+        FaceRead::Copied(revision)
     }
 
     // enable: the settings come from this link once it is connected; without one the defaults stay
@@ -124,12 +153,24 @@ impl HeadsRuntime {
 
     // a player skin packet was handled
     pub fn on_player_skin(&self, event: &PlayerSkinChanged) {
-        let (Some(uuid), Some(skin)) = (event.uuid(), event.skin()) else { return };
+        let Some(uuid) = event.uuid() else { return };
         let uuid = uuid.0;
-        let read = FaceReader::read(&skin);
-        self.diagnostics.record("PlayerSkin", uuid, None, &skin, &read);
-        let Some(face) = read.face else { return };
-        self.log.info("heads skin changed", &[("uuid", &Self::short_id(&uuid)), ("source", read.source)]);
+        let read = event.skin().map(|skin| {
+            let read = FaceReader::read(&skin);
+            self.diagnostics.record("PlayerSkin", uuid, None, &skin, &read);
+            read
+        });
+        let source = read.as_ref().map_or("none", |read| read.source);
+        let face = read.as_ref().map_or("no", |read| if read.face.is_some() { "yes" } else { "no" });
+        let actor = self.lock_faces().actor_of(uuid).map_or_else(|| "none".to_string(), |actor| actor.to_string());
+        self.log.info(
+            "heads skin changed",
+            &[("uuid", &Self::short_id(&uuid)), ("source", source), ("face", face), ("actor", &actor)],
+        );
+        let Some(face) = read.and_then(|read| read.face) else {
+            self.apply_face(FaceUpdate::SkinUnreadable { uuid });
+            return;
+        };
         let icon = Box::new(IconSampler::sample(&face));
         self.lock_chat().on_skin(uuid, icon);
         self.apply_face(FaceUpdate::Skin { uuid, face });
@@ -215,12 +256,19 @@ impl HeadsRuntime {
         if let Some((name, xuid)) = &identity {
             self.lock_chat().on_identity(uuid, xuid, name);
         }
-        let Some(skin) = entry.skin() else { return };
-        let read = FaceReader::read(&skin);
-        self.diagnostics.record("PlayerList.Add", uuid, Some(actor.0), &skin, &read);
-        let Some(face) = read.face else { return };
+        let read = entry.skin().map(|skin| {
+            let read = FaceReader::read(&skin);
+            self.diagnostics.record("PlayerList.Add", uuid, Some(actor.0), &skin, &read);
+            read
+        });
+        let Some((face, source, head_source)) =
+            read.and_then(|read| read.face.map(|face| (face, read.source, read.head_source)))
+        else {
+            self.apply_face(FaceUpdate::Faceless { uuid, actor: actor.0 });
+            return;
+        };
         if self.ready_lines.take() {
-            self.log.info("heads face ready", &[("source", read.source), ("head", read.head_source)]);
+            self.log.info("heads face ready", &[("source", source), ("head", head_source)]);
         }
         if let Some((name, xuid)) = &identity {
             let icon = Box::new(IconSampler::sample(&face));
@@ -336,6 +384,7 @@ impl HeadsRuntime {
         let connected = link.state() == LinkState::Connected;
         let mut reload = connected && !self.configured.swap(true, Ordering::Relaxed);
         reload |= link.poll() && connected;
+        self.switched_off.store(link.switched_off(), Ordering::Relaxed);
         if reload {
             let settings = link.settings();
             self.settings.store(settings);
